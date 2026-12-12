@@ -1,0 +1,217 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PS4 Remote Play</title>
+<style>
+  :root { color-scheme: dark; --bg:#0e1116; --card:#171b22; --fg:#e6e9ee; --mut:#8b94a3; --acc:#3b82f6; --bad:#ef4444; --ok:#22c55e; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg); font:15px/1.5 system-ui, "Segoe UI", Tahoma, sans-serif; }
+  .wrap { max-width: 1100px; margin: 0 auto; padding: 16px; }
+  h1 { font-size: 20px; margin: 0 0 12px; }
+  .row { display:flex; flex-wrap:wrap; gap:12px; }
+  .card { background:var(--card); border-radius:12px; padding:14px; flex:1 1 320px; }
+  label { display:block; color:var(--mut); font-size:13px; margin:8px 0 3px; }
+  input, select { width:100%; padding:9px 10px; border-radius:8px; border:1px solid #2a3140; background:#0e1116; color:var(--fg); direction:ltr; }
+  button { padding:10px 16px; border:0; border-radius:8px; background:var(--acc); color:#fff; font-weight:600; cursor:pointer; margin-top:12px; }
+  button.sec { background:#2a3140; }
+  button.bad { background:var(--bad); }
+  .st { margin-top:10px; font-size:14px; }
+  .ok { color:var(--ok); } .err { color:var(--bad); }
+  #stage { margin-top:14px; background:#000; border-radius:12px; overflow:hidden; position:relative; }
+  canvas { width:100%; height:auto; display:block; aspect-ratio:16/9; background:#000; }
+  #hud { position:absolute; top:8px; left:8px; font:12px monospace; background:#0008; padding:4px 8px; border-radius:6px; direction:ltr; }
+  .hint { color:var(--mut); font-size:12px; margin-top:8px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>PS4 Remote Play</h1>
+  <div class="row">
+    <div class="card">
+      <b>1) إضافة الـ PS4 (مرة واحدة)</b>
+      <label>PS4 IP (على نفس الشبكة)</label>
+      <input id="ip" placeholder="192.168.1.50">
+      <label>Account ID (base64)</label>
+      <input id="acc" placeholder="xxxxxxxxxxx=">
+      <label>Remote Play code (8 أرقام) — Settings ▸ Remote Play Connection Settings ▸ Add Device</label>
+      <input id="pin" inputmode="numeric" maxlength="8" placeholder="12345678">
+      <button id="btnReg">تسجيل</button>
+      <div id="regSt" class="st"></div>
+    </div>
+    <div class="card">
+      <b>2) البث</b>
+      <label>الدقة</label>
+      <select id="res"><option value="2">540p (الأخف على المعالج)</option><option value="3" selected>720p</option><option value="4">1080p</option></select>
+      <label>الفريمات</label>
+      <select id="fps"><option value="30" selected>30</option><option value="60">60</option></select>
+      <label>Bitrate (kbps) — فارغ = افتراضي</label>
+      <input id="br" inputmode="numeric" placeholder="6000">
+      <button id="btnStart">ابدأ البث</button>
+      <button id="btnStop" class="bad">إيقاف</button>
+      <button id="btnFs" class="sec">ملء الشاشة</button>
+      <div id="st" class="st"></div>
+      <div class="hint">يعمل على Chrome أو Edge فقط (WebCodecs). الأفضل كابل شبكة للجهازين.</div>
+    </div>
+  </div>
+  <div id="stage"><canvas id="cv" width="1280" height="720"></canvas><div id="hud">—</div></div>
+</div>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const post = async (url, data) => (await fetch(url, {method:"POST", headers:{"Content-Type":"application/x-www-form-urlencoded"}, body:new URLSearchParams(data||{})})).json();
+
+let abort = null, vdec = null, adec = null, actx = null, nextT = 0;
+let vHeader = null, gotKey = false, lastIdr = 0;
+let fCount = 0, bytes = 0, lastHud = performance.now(), dropped = 0, vdropQ = 0;
+const ctx2d = $("cv").getContext("2d", {alpha:false, desynchronized:true});
+
+async function poll() {
+  try {
+    const s = await (await fetch("/api/status")).json();
+    if (s.registered && !$("ip").value) $("ip").value = s.host;
+    const e = s.status.startsWith("error:");
+    $("st").className = "st " + (e ? "err" : s.status === "streaming" ? "ok" : "");
+    $("st").textContent = "الحالة: " + s.status;
+    if (s.status === "registered") { $("regSt").className = "st ok"; $("regSt").textContent = "تم التسجيل ✔"; }
+    else if (s.status === "registering") { $("regSt").className = "st"; $("regSt").textContent = "جاري التسجيل..."; }
+    else if (e && s.status.includes("registration")) { $("regSt").className = "st err"; $("regSt").textContent = s.status.slice(6); }
+    else if (s.registered) { $("regSt").className = "st ok"; $("regSt").textContent = "مسجّل: " + s.host; }
+  } catch (_) {}
+}
+setInterval(poll, 1000); poll();
+
+$("btnReg").onclick = async () => {
+  const r = await post("/api/register", {host:$("ip").value.trim(), account_id:$("acc").value.trim(), pin:$("pin").value.trim()});
+  if (!r.ok) { $("regSt").className = "st err"; $("regSt").textContent = r.error; }
+};
+$("btnFs").onclick = () => $("stage").requestFullscreen();
+$("btnStop").onclick = async () => { stopLocal(); await post("/api/stop"); };
+
+function stopLocal() {
+  if (abort) abort.abort();
+  abort = null;
+  try { vdec && vdec.close(); } catch (_) {}
+  try { adec && adec.close(); } catch (_) {}
+  try { actx && actx.close(); } catch (_) {}
+  vdec = adec = actx = null; vHeader = null; gotKey = false;
+}
+
+$("btnStart").onclick = async () => {
+  if (!("VideoDecoder" in window) || !("AudioDecoder" in window)) { $("st").className = "st err"; $("st").textContent = "استخدم Chrome أو Edge"; return; }
+  stopLocal();
+  actx = new AudioContext({latencyHint:"interactive"});   // created inside the click => allowed to play
+  await actx.resume();
+  nextT = 0;
+  const r = await post("/api/start", {res:$("res").value, fps:$("fps").value, bitrate:$("br").value.trim()});
+  if (!r.ok) { $("st").className = "st err"; $("st").textContent = r.error; return; }
+  readStream();
+};
+
+// ---- video ----
+function codecFromHeader(h) {
+  for (let i = 0; i + 6 < h.length; i++)
+    if (h[i] === 0 && h[i+1] === 0 && h[i+2] === 1 && (h[i+3] & 31) === 7) {
+      const hx = n => n.toString(16).padStart(2, "0");
+      return "avc1." + hx(h[i+4]) + hx(h[i+5]) + hx(h[i+6]);
+    }
+  return "avc1.640028";
+}
+function setupVideo(header) {
+  vHeader = header;
+  try { vdec && vdec.close(); } catch (_) {}
+  const codec = codecFromHeader(header);
+  vdec = new VideoDecoder({
+    output: f => {
+      const cv = $("cv");
+      if (cv.width !== f.displayWidth) { cv.width = f.displayWidth; cv.height = f.displayHeight; }
+      ctx2d.drawImage(f, 0, 0);
+      f.close(); fCount++;
+    },
+    error: e => { console.error(e); gotKey = false; requestIdr(); }
+  });
+  vdec.configure({codec, optimizeForLatency:true, hardwareAcceleration:"prefer-hardware"});
+  gotKey = false;
+}
+function requestIdr() {
+  const n = performance.now();
+  if (n - lastIdr > 500) { lastIdr = n; post("/api/idr"); }
+}
+function onVideo(flags, data) {
+  if (!vdec || vdec.state !== "configured") return;
+  const key = (flags & 1) !== 0;
+  if (!gotKey && !key) { requestIdr(); return; }
+  if (vdec.decodeQueueSize > 3 && !key) { dropped++; gotKey = false; requestIdr(); return; }  // decoder behind: skip to next keyframe
+  let d = data;
+  if (key) { d = new Uint8Array(vHeader.length + data.length); d.set(vHeader, 0); d.set(data, vHeader.length); gotKey = true; }
+  vdec.decode(new EncodedVideoChunk({type:key ? "key" : "delta", timestamp:Math.round(performance.now() * 1000), data:d}));
+}
+
+// ---- audio ----
+let aRate = 48000, aCh = 2, aTs = 0, aDur = 10000;
+function setupAudio(ch, rate, frameSize) {
+  aRate = rate; aCh = ch; aTs = 0; aDur = Math.round(frameSize / rate * 1e6);
+  try { adec && adec.close(); } catch (_) {}
+  adec = new AudioDecoder({
+    output: ad => {
+      const n = ad.numberOfFrames, buf = actx.createBuffer(ad.numberOfChannels, n, ad.sampleRate);
+      for (let c = 0; c < ad.numberOfChannels; c++) {
+        const t = new Float32Array(n);
+        ad.copyTo(t, {planeIndex:c, format:"f32-planar"});
+        buf.copyToChannel(t, c);
+      }
+      ad.close();
+      const src = actx.createBufferSource(); src.buffer = buf; src.connect(actx.destination);
+      const now = actx.currentTime;
+      if (nextT < now + 0.01 || nextT - now > 0.12) nextT = now + 0.04;   // keep ~40ms of buffer, never let it grow
+      src.start(nextT); nextT += buf.duration;
+    },
+    error: e => console.error(e)
+  });
+  adec.configure({codec:"opus", sampleRate:rate, numberOfChannels:ch});
+}
+function onAudio(data) {
+  if (!adec || adec.state !== "configured") return;
+  adec.decode(new EncodedAudioChunk({type:"key", timestamp:aTs, data}));
+  aTs += aDur;
+}
+
+// ---- stream reader ----
+async function readStream() {
+  abort = new AbortController();
+  let res;
+  try { res = await fetch("/stream", {signal:abort.signal, cache:"no-store"}); } catch (_) { return; }
+  const reader = res.body.getReader();
+  let buf = new Uint8Array(1 << 20), len = 0;
+  try {
+    for (;;) {
+      const {value, done} = await reader.read();
+      if (done) break;
+      bytes += value.length;
+      if (len + value.length > buf.length) { const nb = new Uint8Array(Math.max(buf.length * 2, len + value.length)); nb.set(buf.subarray(0, len)); buf = nb; }
+      buf.set(value, len); len += value.length;
+      let p = 0;
+      while (len - p >= 6) {
+        const type = buf[p], flags = buf[p+1];
+        const n = buf[p+2] | (buf[p+3] << 8) | (buf[p+4] << 16) | (buf[p+5] << 24);
+        if (len - p - 6 < n) break;
+        const payload = buf.slice(p + 6, p + 6 + n);
+        p += 6 + n;
+        if (type === 1) setupVideo(payload);
+        else if (type === 2) onVideo(flags, payload);
+        else if (type === 3) setupAudio(payload[0], payload[2] | (payload[3] << 8) | (payload[4] << 16) | (payload[5] << 24), payload[6] | (payload[7] << 8));
+        else if (type === 4) onAudio(payload);
+      }
+      if (p > 0) { buf.copyWithin(0, p, len); len -= p; }
+      const now = performance.now();
+      if (now - lastHud > 1000) {
+        $("hud").textContent = `${(fCount * 1000 / (now - lastHud)).toFixed(0)} fps | ${(bytes * 8 / (now - lastHud) / 1000).toFixed(1)} Mbps | dropped ${dropped}`;
+        fCount = 0; bytes = 0; lastHud = now;
+      }
+    }
+  } catch (_) {}
+}
+</script>
+</body>
+</html>
